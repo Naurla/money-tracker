@@ -1,6 +1,6 @@
 <?php
 // Set to false when you're done testing, so PHP errors (and file paths) are never shown on the page.
-const APP_DEBUG = true;
+const APP_DEBUG = false;
 
 ini_set('display_errors', APP_DEBUG ? '1' : '0');
 ini_set('display_startup_errors', APP_DEBUG ? '1' : '0');
@@ -419,6 +419,8 @@ function expense_feedback($expense_id, $title, $amount, $final_cat, $orig_cat, $
         if ($sav['balance'] < 0) {
             flash('error', 'Your overall savings are now negative (' . peso($sav['balance']) . '). Cut back on spending or raise this budget.');
         }
+    } elseif (abs($spent - $alloc) < 0.005) {
+        flash('success', "$name budget is now fully used (" . peso($spent) . ' of ' . peso($alloc) . "). If you still need more for $name this month, raise its budget in ⚙️ Edit Budget — otherwise anything extra will be taken from Savings.");
     } elseif ($pct >= 80) {
         flash('warning', "Heads up: $name has used $pct% of its budget. Only " . peso($alloc - $spent) . " left for " . month_label($month) . '.');
     } else {
@@ -505,6 +507,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             flash('error', 'Please pick a valid date that is not in the future.');
         } elseif ($amount <= 0) {
             flash('error', 'Please enter an amount above zero.');
+        } elseif ($type === 'withdrawal' && round($amount, 2) > round(max(0, savings_summary()['balance']), 2)) {
+            // You can't take out more than you have.
+            $available = max(0, savings_summary()['balance']);
+            flash('error', $available > 0
+                ? 'Not enough savings: you can withdraw up to ' . peso($available) . '.'
+                : 'You have no savings to withdraw right now.');
         } else {
             $stmt = $conn->prepare("INSERT INTO savings_transactions (user_id, type, amount, note, txn_date) VALUES (?, ?, ?, ?, ?)");
             $stmt->bind_param("isdss", $user_id, $type, $amount, $note, $date);
@@ -890,7 +898,18 @@ function build_alerts($month, array $r) {
             $msg .= $is_current ? " for the next $days_remaining day(s) — about " . peso($env['remaining'] / max(1, $days_remaining)) . ' per day.' : " in $label.";
             $alerts[] = ['warning', "$name is at $pct% of its budget", $msg, "near:$month:$cid"];
         } elseif ($env['status'] === 'full') {
-            // Spent exactly the budget (e.g. rent paid in full) — nothing to warn about.
+            // Spent exactly the budget (e.g. rent paid in full) — a friendly heads-up, not a warning.
+            if ($is_current) {
+                // Suggest the category with the most unused money as a place to borrow from.
+                $donor = null;
+                foreach ($envelopes as $o) {
+                    if ($o['id'] !== $cid && $o['remaining'] > 0 && (!$donor || $o['remaining'] > $donor['remaining'])) $donor = $o;
+                }
+                $msg = "You've spent the whole " . peso($env['allocated']) . " budgeted for $name this month. Still need more for it? Raise its budget in ⚙️ Edit Budget";
+                $msg .= $donor ? " — {$donor['name']} still has " . peso($donor['remaining']) . " unused that you could move." : '.';
+                $msg .= ' Otherwise, anything extra you record under it will be taken from Savings.';
+                $alerts[] = ['success', "$name budget fully used", $msg, "full:$month:$cid"];
+            }
         } elseif ($is_current && ($env['spent'] / $env['allocated']) > $expected_ratio + 0.15) {
             $alerts[] = ['info', "$name is spending ahead of pace",
                 "$pct% used but only " . round($expected_ratio * 100) . "% of the month has passed. Keep it under " . peso($env['remaining'] / max(1, $days_remaining)) . " per day to stay within budget.",
@@ -957,7 +976,7 @@ if ($sav_overall['balance'] < 0) {
 sync_notifications(null, $global_alerts);
 
 $alerts   = array_merge($global_alerts, $alerts); // used by the printed report
-$severity = ['danger' => 0, 'warning' => 1, 'info' => 2];
+$severity = ['danger' => 0, 'warning' => 1, 'info' => 2, 'success' => 3];
 usort($alerts, fn($a, $b) => $severity[$a[0]] <=> $severity[$b[0]]);
 
 // Savings modal data
@@ -1028,6 +1047,7 @@ $alert_meta = [
     'danger'  => ['icon' => '✕', 'border' => '#dc3c3d', 'bg' => '#fdecec', 'text' => '#b3261e'],
     'warning' => ['icon' => '!', 'border' => '#fbb315', 'bg' => '#fff6e0', 'text' => '#8a5a00'],
     'info'    => ['icon' => 'i', 'border' => '#257de0', 'bg' => '#e8f1fd', 'text' => '#1757ac'],
+    'success' => ['icon' => '✓', 'border' => '#0aac23', 'bg' => '#e8f5e9', 'text' => '#006c10'],
 ];
 $toast_meta = [
     'success' => ['icon' => '✓', 'border' => '#0aac23', 'bg' => '#e8f5e9', 'text' => '#006c10'],
@@ -1641,6 +1661,7 @@ function meter_html($allocated, $spent, $status_color) {
                         <div>
                             <label class="block text-xs font-semibold text-gray-700 mb-1">Amount (₱)</label>
                             <input type="number" step="0.01" min="0.01" name="amount" required class="w-full p-2.5 border border-[#bac7b5] rounded-lg focus:ring-2 focus:ring-[#2c4219] focus:outline-none">
+                            <p id="withdrawHint" class="hidden text-[11px] font-semibold text-gray-500 mt-1">You can withdraw up to <?= peso(max(0, $sav_overall['balance'])) ?>.</p>
                         </div>
                         <div>
                             <label class="block text-xs font-semibold text-gray-700 mb-1">Date</label>
@@ -2031,19 +2052,26 @@ function meter_html($allocated, $spent, $status_color) {
             document.querySelectorAll('.modal-overlay.flex').forEach(m => closeModal(m.id));
         });
 
-        // Savings withdrawals: warn before going negative
+        // Savings withdrawals: you can't take out more than you have
         document.addEventListener('DOMContentLoaded', () => {
             const f = document.getElementById('savingsTxnForm');
             if (!f) return;
+            const available = Math.max(0, savingsBalance);
+            const hint = document.getElementById('withdrawHint');
+            f.querySelectorAll('input[name="type"]').forEach(r => r.addEventListener('change', () => {
+                hint.classList.toggle('hidden', f.elements['type'].value !== 'withdrawal');
+            }));
             f.addEventListener('submit', (e) => {
                 if (f.elements['type'].value !== 'withdrawal') return;
                 const amt = parseFloat(f.amount.value) || 0;
-                if (savingsBalance - amt >= 0) return;
+                if (Math.round(amt * 100) <= Math.round(available * 100)) return;
                 e.preventDefault();
-                appDialog({ tone: 'danger', title: 'Withdraw more than you have?',
-                    message: 'This withdrawal is larger than your overall savings.',
-                    details: [['Savings now', peso.format(savingsBalance)], ['Withdraw', '− ' + peso.format(amt)], ['Savings after', peso.format(savingsBalance - amt), '#b3261e']],
-                    okText: 'Withdraw anyway' }).then(ok => { if (ok) submitOnce(f); });
+                appDialog({
+                    tone: 'danger', alertOnly: true, okText: 'Change amount',
+                    title: available > 0 ? 'Not enough savings' : 'No savings to withdraw',
+                    message: available > 0 ? `You can withdraw up to ${peso.format(available)}.` : 'Your savings balance is zero, so nothing can be withdrawn.',
+                    details: [['Savings now', peso.format(savingsBalance)], ['You tried to withdraw', peso.format(amt), '#b3261e']],
+                }).then(() => { f.amount.focus(); f.amount.select(); });
             });
         });
 
