@@ -645,6 +645,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         redirect_to($month);
     }
+    elseif ($action === 'reset_budget') {
+        $month = $_POST['budget_month'] ?? '';
+        if (!valid_month($month) || $month > $this_month) {
+            flash('error', 'Invalid budget month.');
+            redirect_to($active_month);
+        }
+
+        $del = $conn->prepare("DELETE FROM monthly_budgets WHERE user_id = ? AND budget_month = ?");
+        $del->bind_param("is", $user_id, $month);
+        $del->execute();
+
+        if ($del->affected_rows > 0) {
+            flash('success', 'Budget for ' . month_label($month) . ' was reset. You can now set up a new budget or copy one from another month.');
+            rebalance_month($month);
+        } else {
+            flash('info', 'No saved budget was found for ' . month_label($month) . '.');
+        }
+        redirect_to($month);
+    }
     elseif ($action === 'copy_specific_budget') {
         $target_month = $_POST['target_month'] ?? '';
         $source_month = $_POST['source_month'] ?? '';
@@ -1870,7 +1889,15 @@ function meter_html($allocated, $spent, $status_color) {
                 </div>
 
                 <div class="bg-[#e8f5e9] p-4 rounded-xl mb-4">
-                    <strong class="text-[#2c4219] block mb-1">Allocate Amounts to Categories</strong>
+                    <div class="flex flex-wrap items-center justify-between gap-2 mb-1">
+                        <strong class="text-[#2c4219]">Allocate Amounts to Categories</strong>
+                        <div class="flex items-center gap-3">
+                            <?php if ($total_income > 0): ?>
+                                <button type="button" onclick="setTotalBudgetToIncome(<?= (float)$total_income ?>)" class="text-xs font-semibold text-[#0288d1] hover:underline">Use Income (<?= peso($total_income) ?>)</button>
+                            <?php endif; ?>
+                            <button type="button" onclick="clearBudgetAllocations()" class="text-xs font-semibold text-gray-600 hover:text-[#b3261e] underline">Clear Allocations</button>
+                        </div>
+                    </div>
                     <p class="text-xs text-gray-600 mb-3">Remaining unassigned funds will automatically go into your <strong>Savings</strong>. Expenses in a category left at ₱0 are filed under <strong><?= h($cat_names[$misc_cat_id]) ?></strong> and paid from Savings.</p>
 
                     <div class="space-y-3">
@@ -1904,6 +1931,21 @@ function meter_html($allocated, $spent, $status_color) {
 
                 <button type="submit" id="saveBudgetBtn" disabled class="w-full bg-[#2c4219] hover:bg-[#485c35] disabled:bg-gray-400 text-white font-bold p-3.5 rounded-xl transition shadow">Save Budget</button>
             </form>
+            <?php if ($has_budget): ?>
+                <div class="mt-4 pt-4 border-t border-gray-200 flex flex-wrap items-center justify-between gap-3">
+                    <span class="text-xs text-gray-500">Want to start over or copy another month's budget?</span>
+                    <form method="POST"
+                        data-confirm="<?= h('This will remove the ' . month_label($active_month) . ' budget and all its category allocations.' . ($total_spent > 0 ? ' Any expenses logged this month will move to ' . $cat_names[$misc_cat_id] . ' (paid from Savings) until you set a new budget.' : '')) ?>"
+                        data-confirm-title="Reset <?= h(month_label($active_month)) ?> budget?"
+                        data-confirm-tone="danger"
+                        data-confirm-ok="Reset Budget">
+                        <?= csrf_field() ?>
+                        <input type="hidden" name="action" value="reset_budget">
+                        <input type="hidden" name="budget_month" value="<?= h($active_month) ?>">
+                        <button type="submit" class="px-3.5 py-2 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-[#b3261e] text-xs font-bold whitespace-nowrap transition">Reset Month's Budget</button>
+                    </form>
+                </div>
+            <?php endif; ?>
         </div>
     </div>
 
@@ -2320,6 +2362,21 @@ function meter_html($allocated, $spent, $status_color) {
             } else {
                 summaryDiv.innerHTML = '<div class="text-sm font-bold text-gray-500">Allocated: ₱0.00 / ₱0.00</div>';
                 btn.disabled = true;
+            }
+        }
+
+        function clearBudgetAllocations() {
+            document.querySelectorAll('#modalBudget .alloc-amount').forEach(input => {
+                input.value = '0.00';
+            });
+            calculatePercentages();
+        }
+
+        function setTotalBudgetToIncome(income) {
+            const totalInput = document.getElementById('masterTotalBudget');
+            if (totalInput) {
+                totalInput.value = Number(income).toFixed(2);
+                calculatePercentages();
             }
         }
 
